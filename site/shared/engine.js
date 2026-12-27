@@ -1,7 +1,8 @@
 // The room itself. Runs in the host's browser and is the only authority on what happened.
 // Players receive nothing they should not see: hidden tokens, covered squares and secret rolls never leave the host.
 import { roll, degree, cryptoRng } from './dice.js';
-import { normalize, derive, acPenalty, cleanConditions, cleanArt, npcStats } from './rules.js';
+import { normalize, derive, acPenalty, cleanConditions, cleanArt, cleanShape, cleanScale, npcStats } from './rules.js';
+import { WEAPONS } from './data.js';
 import { TEMPLATES } from './maps.js';
 
 class Oops extends Error {}
@@ -53,7 +54,7 @@ export function newRoom({ name, hostId, hostName, template, scene }) {
 }
 
 export class Room {
-  constructor(state, { send, save = () => {}, rng = cryptoRng }) { Object.assign(this, { s: state, send, save, rng, online: new Set(), sent: new Map() }); for (const [id, x] of Object.entries(state.scenes)) state.scenes[id] = upgradeScene(x); }
+  constructor(state, { send, save = () => {}, rng = cryptoRng }) { Object.assign(this, { s: state, send, save, rng, online: new Set(), sent: new Map(), pointing: new Set() }); for (const [id, x] of Object.entries(state.scenes)) state.scenes[id] = upgradeScene(x); }
   isGM(uid) { return uid === this.s.gmId; }
   canBuild(uid) { return this.isGM(uid) || this.s.openBuild; }
   each(fn) { for (const uid of this.online) { const m = fn(uid); if (m) this.send(uid, m); } }
@@ -69,10 +70,10 @@ export class Room {
     m[uid].name = str(name, 24) || 'Player';
     this.online.add(uid); this.appear(uid); this.welcome(uid); this.members(); this.save();
   }
-  leave(uid) { if (this.online.delete(uid)) this.members(); }
+  leave(uid) { if (this.online.delete(uid)) { this.each(() => ({ t: 'cursor', uid, off: true })); this.members(); } }
   welcome(uid) {
     const s = this.s, gm = this.isGM(uid);
-    this.send(uid, { t: 'welcome', you: uid, code: s.code, name: s.name, hostId: s.hostId, gmId: s.gmId, openBuild: s.openBuild, members: this.memberView(), active: s.active, scenes: this.sceneList(gm), scene: this.sceneView(s.scenes[s.active], uid), init: this.initView(uid), log: s.log.map(e => this.logView(e, uid)).filter(Boolean), chars: Object.fromEntries(Object.entries(s.members).filter(([id, m]) => m.char && (gm || id === uid)).map(([id, m]) => [id, m.char])) });
+    this.send(uid, { t: 'welcome', you: uid, code: s.code, name: s.name, hostId: s.hostId, gmId: s.gmId, openBuild: s.openBuild, freeMove: !!s.freeMove, members: this.memberView(), active: s.active, scenes: this.sceneList(gm), scene: this.sceneView(s.scenes[s.active], uid), init: this.initView(uid), log: s.log.map(e => this.logView(e, uid)).filter(Boolean), chars: Object.fromEntries(Object.entries(s.members).filter(([id, m]) => m.char && (gm || id === uid)).map(([id, m]) => [id, m.char])) });
   }
   memberView() { return Object.entries(this.s.members).map(([id, m]) => ({ id, name: m.name, color: m.color, online: this.online.has(id), char: m.char ? { id: m.char.id, name: m.char.data.name, cls: m.char.data.cls, level: m.char.data.level, portrait: m.char.data.portrait } : null })); }
   members() { const v = this.memberView(); this.each(() => ({ t: 'members', members: v, gmId: this.s.gmId })); }
@@ -107,7 +108,16 @@ export class Room {
   sceneView(s, uid) {
     const gm = this.isGM(uid), levels = this.layersFor(s, uid).map(l => ({ ...l, tiles: gm || !s.fogOn ? l.tiles : Object.fromEntries(Object.entries(l.tiles).filter(([k]) => fogOpen(l.fog, k))), props: this.propsView(s, l, uid) }));
     if (!gm) this.sent.set(uid, this.sightKey(s, uid));
-    return { id: s.id, name: s.name, w: s.w, h: s.h, fogOn: s.fogOn, start: gm ? s.start : null, levels, vantage: gm ? s.levels.map(l => l.id) : this.vantage(s, uid), tokens: this.tokensView(s, uid) };
+    return { id: s.id, name: s.name, w: s.w, h: s.h, fogOn: s.fogOn, start: gm ? s.start : null, levels, vantage: gm ? s.levels.map(l => l.id) : this.vantage(s, uid), tokens: this.tokensView(s, uid), marks: this.marksView(s, uid), ...(this.s.freeMove ? { layerNames: s.levels.map(l => ({ id: l.id, name: l.name })) } : {}) };
+  }
+  // Highlighted squares, by layer: { levelId: { "x,y": member id } }. Players get only those on squares they can see.
+  marksView(s, uid) { return Object.fromEntries(Object.entries(s.marks ?? {}).map(([id, cells]) => { const l = s.levels.find(x => x.id === id); return [id, l ? Object.fromEntries(Object.entries(cells).filter(([k]) => { const [x, y] = k.split(',').map(Number); return this.sees(s, uid, l, x, y); })) : {}]; })); }
+  pushMarks(s) { this.watch(s, uid => ({ t: 'marks', scene: s.id, marks: this.marksView(s, uid) })); }
+  // Where someone is pointing. Never saved, and never shown over something the other person can’t see.
+  cursor(uid, m) {
+    const s = typeof m.scene === 'string' && Object.hasOwn(this.s.scenes, m.scene) ? this.s.scenes[m.scene] : null, l = s?.levels.find(x => x.id === m.level), ok = !m.off && l && s.id === this.s.active && Number.isFinite(m.x) && Number.isFinite(m.y), x = Math.floor(m.x), y = Math.floor(m.y);
+    const under = ok ? Object.values(s.tokens).filter(t => t.level === l.id && x >= t.x && y >= t.y && x < t.x + t.size && y < t.y + t.size) : [];
+    for (const to of this.online) if (to !== uid) { const show = ok && this.sees(s, to, l, x, y) && under.every(t => this.tokenVisible(s, t, to)), k = `${uid} ${to}`; if (show) { this.pointing.add(k); this.send(to, { t: 'cursor', uid, scene: s.id, level: l.id, x: m.x, y: m.y }); } else if (this.pointing.delete(k)) this.send(to, { t: 'cursor', uid, off: true }); }
   }
   sightKey(s, uid) { return s.id + this.vantage(s, uid).sort().join(); }
   initView(uid) {
@@ -143,31 +153,33 @@ export class Room {
     let t = Object.values(s.tokens).find(x => x.owner === uid); const from = Object.values(this.s.scenes).find(x => x !== s && Object.values(x.tokens).some(y => y.owner === uid));
     if (!t) {
       t = from ? Object.values(from.tokens).find(y => y.owner === uid) : { id: newId(), name: m.name, size: 1, art: 't:knight', color: m.color, owner: uid, charId: null, hidden: false, conditions: {}, hp: 0, maxHp: 0, perception: 0 };
-      if (from) { delete from.tokens[t.id]; this.pushTokens(from); }
+      if (from) { delete t.plan; delete from.tokens[t.id]; this.pushTokens(from); }
       Object.assign(t, this.openSpot(s)); s.tokens[t.id] = t;
     }
     t.name = m.char?.data.name || m.name; t.charId = m.char?.id ?? null; if (!m.char) Object.assign(t, { hp: 0, maxHp: 0 });
     if (m.char) this.syncChar(uid); else this.pushTokens(s);
   }
   openSpot(s) {
-    const at = s.start ?? { x: s.w >> 1, y: s.h >> 1, level: this.ground(s).id }, l = s.levels.find(x => x.id === at.level) ?? this.ground(s), taken = new Set(Object.values(s.tokens).filter(t => t.level === l.id).flatMap(t => Array.from({ length: t.size ** 2 }, (_, i) => `${t.x + i % t.size},${t.y + Math.floor(i / t.size)}`)));
-    let fallback = null;
+    const at = s.start ?? Object.values(s.tokens).find(t => t.owner && t.x >= 0) ?? { x: s.w >> 1, y: s.h >> 1, level: this.ground(s).id }, l = s.levels.find(x => x.id === at.level) ?? this.ground(s), taken = new Set(Object.values(s.tokens).filter(t => t.level === l.id).flatMap(t => Array.from({ length: t.size ** 2 }, (_, i) => `${t.x + i % t.size},${t.y + Math.floor(i / t.size)}`)));
+    let fallback = null, dark = null; // with fog on, a revealed square beats a closer covered one
     for (let r = 0; r < Math.max(s.w, s.h); r++) for (let y = at.y - r; y <= at.y + r; y++) for (let x = at.x - r; x <= at.x + r; x++) {
       if (Math.max(Math.abs(x - at.x), Math.abs(y - at.y)) !== r || x < 0 || y < 0 || x >= s.w || y >= s.h || taken.has(`${x},${y}`)) continue;
-      fallback ??= { x, y, level: l.id }; if (!SOLID.includes(l.tiles[`${x},${y}`] ?? l.base)) return { x, y, level: l.id };
+      fallback ??= { x, y, level: l.id }; if (!SOLID.includes(l.tiles[`${x},${y}`] ?? l.base)) { if (!s.fogOn || fogOpen(l.fog, `${x},${y}`)) return { x, y, level: l.id }; dark ??= { x, y, level: l.id }; }
     }
-    return fallback ?? { x: at.x, y: at.y, level: l.id };
+    return dark ?? fallback ?? { x: at.x, y: at.y, level: l.id };
   }
   syncChar(uid) {
     const m = this.s.members[uid]; if (!m?.char) return;
     const c = m.char.data, d = derive(c);
     for (const s of Object.values(this.s.scenes)) {
       let hit = false;
-      for (const t of Object.values(s.tokens)) if (t.charId === m.char.id && t.owner === uid) { Object.assign(t, { name: c.name || m.name, art: c.portrait ?? t.art, hp: d.hp, maxHp: d.hpMax, tempHp: c.tempHp, ac: d.ac.mod, perception: d.initiative, conditions: c.conditions }); hit = true; }
+      for (const t of Object.values(s.tokens)) if (t.charId === m.char.id && t.owner === uid) { Object.assign(t, { name: c.name || m.name, art: c.icon?.art ?? c.portrait ?? 't:knight', shape: c.icon?.shape ?? 'circle', scale: c.icon?.scale ?? 1, hp: d.hp, maxHp: d.hpMax, tempHp: c.tempHp, ac: d.ac.mod, perception: d.initiative, conditions: c.conditions }); hit = true; }
       if (hit) this.pushTokens(s);
     }
   }
   editChar(uid, fn) { const ch = this.s.members[uid]?.char; if (!ch) return; fn(ch.data); ch.data = normalize({ ...ch.data, updated: Math.max(Date.now(), ch.data.updated + 1) }); this.syncChar(uid); this.pushChar(uid); }
+  // Awards carry ids, so a sheet edited elsewhere gets each one exactly once.
+  settle(uid) { const m = this.s.members[uid], c = m?.char?.data, due = (m?.awards ?? []).filter(a => a.char === m.char?.id && !c.got.includes(a.id)); if (due.length) this.editChar(uid, x => { for (const a of due) { x.hero = Math.max(0, Math.min(3, x.hero + a.hero)); x.xp = Math.max(0, x.xp + a.xp); if (a.item) receive(x, a.item); x.got = [...x.got, a.id].slice(-200); } }); }
   vitals(scene, t, { hp, conditions }) {
     if (t.charId) return this.editChar(t.owner, c => { if (hp !== undefined) { c.hp = hp; } if (conditions) c.conditions = conditions; });
     if (hp !== undefined) t.hp = hp; if (conditions) t.conditions = conditions;
@@ -181,7 +193,7 @@ export class Room {
   }
 
   handle(uid, msg) {
-    if (!this.online.has(uid) || !msg || typeof msg !== 'object') return;
+    if (!this.online.has(uid) || !msg || typeof msg !== 'object') return; if (msg.op === 'cursor') return this.cursor(uid, msg);
     const fn = Object.hasOwn(OPS, msg.op) ? OPS[msg.op] : null;
     try { need(fn, 'Unknown action.'); fn.call(this, uid, msg); this.save(); }
     catch (e) { if (!(e instanceof Oops) && !/roll|dice/i.test(e.message)) console.error(e); this.send(uid, { t: 'error', text: e instanceof Oops || /roll|dice/i.test(e.message) ? e.message : 'That didn’t work.' }); }
@@ -195,18 +207,20 @@ export class Room {
 }
 
 const cleanProp = (p, s) => ({ art: cleanArt(p.art) ?? 'p:crate', x: half(p.x, -20, s.w + 20), y: half(p.y, -20, s.h + 20), w: half(p.w, .5, 40), h: half(p.h, .5, 40), rot: int(p.rot ?? 0, -360, 360) % 360 });
+// Weapons from the list become usable strikes; everything else goes in the pack.
+function receive(c, { name, qty, bulk }) { if (Object.hasOwn(WEAPONS, name) && c.weapons.length + qty <= 20) { for (let i = 0; i < qty; i++) c.weapons.push({ base: name, name: '', potency: 0, striking: 0, bonus: 0 }); return; } const g = c.gear.find(x => x.name === name && x.bulk === bulk); if (g) g.qty += qty; else c.gear.push({ name, qty, bulk }); }
 const cellKeys = (cells, s) => { need(cells && typeof cells === 'object'); const e = Object.entries(cells); need(e.length <= 60000, 'That is too much at once.'); return e.filter(([k]) => inside(k, s.w, s.h)); };
 function resize(s, left, top, w, h) { // moves everything when squares are added or removed on the left or top
   const re = o => Object.fromEntries(Object.entries(o).map(([k, v]) => { const [x, y] = k.split(',').map(Number); return [x + left, y + top, v]; }).filter(([x, y]) => x >= 0 && y >= 0 && x < w && y < h).map(([x, y, v]) => [`${x},${y}`, v]));
-  s.w = w; s.h = h;
+  s.w = w; s.h = h; for (const id in s.marks) s.marks[id] = re(s.marks[id]);
   for (const l of s.levels) { l.tiles = re(l.tiles); l.fog.cells = re(l.fog.cells); for (const p of l.props) { p.x += left; p.y += top; } l.props = l.props.filter(p => p.x + p.w > 0 && p.y + p.h > 0 && p.x < w && p.y < h); }
-  for (const t of [...Object.values(s.tokens), ...(s.start ? [s.start] : [])]) { t.x += left; t.y += top; place(t, s); }
+  for (const t of [...Object.values(s.tokens), ...(s.start ? [s.start] : [])]) { t.x += left; t.y += top; delete t.plan; place(t, s); }
 }
 const place = (t, s) => { t.x = int(t.x ?? 0, 0, s.w - 1); t.y = int(t.y ?? 0, 0, s.h - 1); };
 
 const OPS = {
   // ----- Room -----
-  'room.edit'(uid, m) { this.gm(uid); if (m.name !== undefined) this.s.name = str(m.name, 60) || this.s.name; if (m.openBuild !== undefined) this.s.openBuild = !!m.openBuild; this.each(() => ({ t: 'room', name: this.s.name, openBuild: this.s.openBuild })); },
+  'room.edit'(uid, m) { this.gm(uid); if (m.name !== undefined) this.s.name = str(m.name, 60) || this.s.name; if (m.openBuild !== undefined) this.s.openBuild = !!m.openBuild; if (m.freeMove !== undefined) this.s.freeMove = !!m.freeMove; this.each(() => ({ t: 'room', name: this.s.name, openBuild: this.s.openBuild, freeMove: !!this.s.freeMove })); if (m.freeMove !== undefined) this.pushScene(this.s.scenes[this.s.active]); },
   'gm.give'(uid, m) { need(uid === this.s.hostId || this.isGM(uid), 'Only the host or gamemaster can do that.'); need(Object.hasOwn(this.s.members, m.to), 'They are not in this room.'); const old = this.s.gmId; this.s.gmId = m.to; for (const x of Object.values(this.s.scenes)) for (const t of Object.values(x.tokens)) if (t.owner === m.to && !t.charId) this.dropToken(x, t.id); if (this.online.has(old)) this.appear(old); for (const u of this.online) this.welcome(u); this.log({ kind: 'note', text: `${this.s.members[m.to].name} is now the gamemaster.` }); },
   'member.kick'(uid, m) {
     this.gm(uid); need(Object.hasOwn(this.s.members, m.id) && m.id !== this.s.hostId && m.id !== uid, 'You can’t remove that person.');
@@ -215,10 +229,26 @@ const OPS = {
   },
 
   // ----- Characters -----
-  'char.bring'(uid, m) { need(/^[\w-]{6,40}$/.test(m.id ?? '') && JSON.stringify(m.data ?? '').length < 100_000, 'That character could not be read.'); this.s.members[uid].char = { id: m.id, data: normalize(m.data) }; if (this.isGM(uid)) this.syncChar(uid); else this.appear(uid); this.members(); this.pushChar(uid); },
+  'char.bring'(uid, m) { need(/^[\w-]{6,40}$/.test(m.id ?? '') && JSON.stringify(m.data ?? '').length < 100_000, 'That character could not be read.'); const data = normalize(m.data), plain = Object.values(this.s.scenes).flatMap(s => Object.values(s.tokens)).find(t => t.owner === uid && !t.charId && t.custom);
+    if (!data.icon && plain) { data.icon = { art: plain.art, shape: cleanShape(plain.shape), scale: cleanScale(plain.scale) }; data.updated = Math.max(Date.now(), data.updated + 1); } // keep the look chosen before bringing a character
+    this.s.members[uid].char = { id: m.id, data }; if (this.isGM(uid)) this.syncChar(uid); else this.appear(uid); this.settle(uid); this.members(); this.pushChar(uid);
+  },
+  'item.give'(uid, m) {
+    this.gm(uid); need(Array.isArray(m.ids)); const i = m.item ?? {}, bulk = Number(i.bulk ?? 0), item = { name: str(i.name, 60), qty: int(i.qty ?? 1, 1, 9999), bulk: bulk >= 0 && bulk <= 50 ? Math.round(bulk * 10) / 10 : 0 }, names = []; need(item.name, 'Give the item a name.');
+    for (const id of new Set(m.ids)) { const x = Object.hasOwn(this.s.members, id) && this.s.members[id]; if (!x?.char) continue; need(x.char.data.gear.length < 100, `${x.char.data.name || x.name} can’t carry another kind of item.`); x.awards = [...(x.awards ?? []), { id: newId(), char: x.char.id, hero: 0, xp: 0, item }].slice(-30); this.settle(id); names.push(x.char.data.name || x.name); }
+    need(names.length, 'Nobody there has brought a character yet.'); this.log({ kind: 'note', text: `${new Intl.ListFormat('en').format(names)} ${names.length > 1 ? 'each receive' : 'receives'} ${item.name}${item.qty > 1 ? ` × ${item.qty}` : ''}.` });
+  },
+  award(uid, m) {
+    this.gm(uid); need(Array.isArray(m.ids)); const hero = int(m.hero ?? 0, -3, 3), xp = int(m.xp ?? 0, -100000, 100000), names = []; need(hero || xp, 'Enter an amount first.');
+    const ready = [...new Set(m.ids)].filter(id => Object.hasOwn(this.s.members, id) && this.s.members[id].char); need(ready.length, 'Nobody there has brought a character yet.');
+    for (const id of ready) { const x = this.s.members[id], c = x.char.data; if (!xp && (hero > 0 ? c.hero >= 3 : c.hero <= 0)) continue; x.awards = [...(x.awards ?? []), { id: newId(), char: x.char.id, hero, xp }].slice(-30); this.settle(id); names.push(c.name || x.name); }
+    need(names.length, hero > 0 ? 'They already have 3 Hero Points, the most anyone can hold.' : 'They have no Hero Points to lose.'); this.members();
+    const verb = n => (n > 0 ? 'gain' : 'lose') + (names.length > 1 ? '' : 's'), say = (n, what) => n && `${xp && hero && n === hero && xp > 0 === hero > 0 ? '' : `${verb(n)} `}${Math.abs(n).toLocaleString('en')} ${what}`;
+    this.log({ kind: 'note', text: `${new Intl.ListFormat('en').format(names)} ${[say(xp, 'XP'), say(hero, Math.abs(hero) > 1 ? 'Hero Points' : 'Hero Point')].filter(Boolean).join(' and ')}.` });
+  },
   'char.edit'(uid, m) { // the gamemaster may adjust anyone's hit points and conditions; players send their whole sheet
     const to = m.uid ?? uid; need(to === uid || this.isGM(uid)); const ch = this.s.members[to]?.char; need(ch, 'No character there.');
-    this.editChar(to, c => { if (to === uid && m.data) Object.assign(c, normalize(m.data)); else { if (m.hp !== undefined) c.hp = int(m.hp, 0, derive(c).hpMax); if (m.conditions) c.conditions = cleanConditions(m.conditions); } }); this.members();
+    this.editChar(to, c => { if (to === uid && m.data) Object.assign(c, normalize(m.data)); else { if (m.hp !== undefined) c.hp = int(m.hp, 0, derive(c).hpMax); if (m.hero !== undefined) c.hero = int(m.hero, 0, 3); if (m.xp !== undefined) c.xp = int(m.xp, 0, 1e6); if (m.conditions) c.conditions = cleanConditions(m.conditions); } }); this.settle(to); this.members();
   },
   'token.mine'(uid, m) {
     const s = this.scene(this.s.active), ch = this.s.members[uid].char; need(ch, 'Bring a character into the room first.'); let old = null;
@@ -248,7 +278,7 @@ const OPS = {
   // ----- Layers -----
   'layer.add'(uid, m) { this.gm(uid); const s = this.scene(m.scene); need(s.levels.length < MAX_LAYERS, `Maps can have ${MAX_LAYERS} layers.`); const z = m.below ? s.levels[0].z - 1 : s.levels.at(-1).z + 1, l = newLayer(z, { base: z < 0 ? 'rock' : null, open: m.open !== false, name: z < -1 ? `Tunnels, depth ${-z}` : z > 0 && m.open === false ? `Floor ${z + 1}` : z > 1 ? `Cliff top, height ${z}` : undefined }); if (z < 0) s.levels.unshift(l); else s.levels.push(l); this.pushScene(s); this.send(uid, { t: 'layer', scene: s.id, level: l.id }); },
   'layer.edit'(uid, m) { this.gm(uid); const s = this.scene(m.scene), l = this.layer(s, m.level); if (m.name !== undefined) l.name = str(m.name, 40) || l.name; if (m.open !== undefined) l.open = l.z > 0 && !!m.open; if (m.base !== undefined) { need(m.base === null || TERRAINS.includes(m.base), 'Unknown terrain.'); l.base = m.base; } if (m.bg !== undefined) l.bg = cleanArt(m.bg); this.pushScene(s); },
-  'layer.del'(uid, m) { this.gm(uid); const s = this.scene(m.scene), l = this.layer(s, m.level); need(l.z !== 0, 'The ground layer has to stay.'); const g = this.ground(s); s.levels = s.levels.filter(x => x !== l); for (const x of s.levels) { if (l.z > 0 && x.z > l.z) x.z--; if (l.z < 0 && x.z < l.z) x.z++; for (const p of x.props) if (p.link === l.id) delete p.link; } for (const t of [...Object.values(s.tokens), ...(s.start ? [s.start] : [])]) if (t.level === l.id) t.level = g.id; this.pushScene(s); this.pushInit(); },
+  'layer.del'(uid, m) { this.gm(uid); const s = this.scene(m.scene), l = this.layer(s, m.level); need(l.z !== 0, 'The ground layer has to stay.'); const g = this.ground(s); if (s.marks) delete s.marks[l.id]; s.levels = s.levels.filter(x => x !== l); for (const x of s.levels) { if (l.z > 0 && x.z > l.z) x.z--; if (l.z < 0 && x.z < l.z) x.z++; for (const p of x.props) if (p.link === l.id) delete p.link; } for (const t of [...Object.values(s.tokens), ...(s.start ? [s.start] : [])]) if (t.level === l.id) t.level = g.id; this.pushScene(s); this.pushInit(); },
 
   'tiles.set'(uid, m) {
     const [s, l] = this.buildLayer(uid, m), cells = {}, can = this.isGM(uid) || !s.fogOn;
@@ -268,7 +298,7 @@ const OPS = {
     this.gm(uid); const s = this.scene(m.scene);
     if (m.on !== undefined || m.all !== undefined) { if (m.on !== undefined) s.fogOn = !!m.on; if (m.all !== undefined) this.layer(s, m.level).fog = { all: !!m.all, cells: {} }; this.pushScene(s); return this.pushInit(); }
     const l = this.layer(s, m.level), cells = {}, tiles = {}; for (const [k, v] of cellKeys(m.cells, s)) { if (!!v !== l.fog.all) l.fog.cells[k] = 1; else delete l.fog.cells[k]; cells[k] = v ? 1 : 0; if (v && l.tiles[k]) tiles[k] = l.tiles[k]; }
-    this.watch(s, u => this.layersFor(s, u).includes(l) ? { t: 'fog', scene: s.id, level: l.id, cells, tiles } : null); this.pushProps(s, l); this.pushTokens(s); this.pushInit();
+    this.watch(s, u => this.layersFor(s, u).includes(l) ? { t: 'fog', scene: s.id, level: l.id, cells, tiles } : null); this.pushProps(s, l); this.pushTokens(s); if (s.marks) this.pushMarks(s); this.pushInit();
   },
 
   // ----- Tokens -----
@@ -278,11 +308,22 @@ const OPS = {
     const same = Object.values(s.tokens).filter(x => x.name.replace(/ \d+$/, '') === n.name).length; if (same) n.name += ` ${same + 1}`;
     place(n, s); s.tokens[n.id] = n; if (t.set) editToken(n, t.set); this.pushTokens(s);
   },
-  'token.move'(uid, m) { const s = this.scene(m.scene), t = this.token(s, m.id, uid); t.x = m.x; t.y = m.y; place(t, s); this.pushTokens(s); },
+  'token.move'(uid, m) { const s = this.scene(m.scene), t = this.token(s, m.id, uid); t.x = m.x; t.y = m.y; delete t.plan; place(t, s); this.pushTokens(s); },
+  'token.plan'(uid, m) { const s = this.scene(m.scene), t = this.token(s, m.id, uid); if (m.off) delete t.plan; else { const p = { x: m.x, y: m.y }; place(p, s); if (p.x === t.x && p.y === t.y) delete t.plan; else t.plan = p; } this.pushTokens(s); },
+  'mark.set'(uid, m) { // anyone can highlight squares they can see; only the gamemaster clears someone else’s
+    const s = this.scene(m.scene), l = this.layer(s, m.level); need(this.isGM(uid) || s.id === this.s.active); const c = ((s.marks ??= {})[l.id] ??= {});
+    for (const [k, v] of cellKeys(m.cells, s)) { const [x, y] = k.split(',').map(Number); if (!this.sees(s, uid, l, x, y)) continue; if (v) { if (c[k] || Object.keys(c).length < 5000) c[k] = uid; } else if (c[k] === uid || this.isGM(uid)) delete c[k]; } this.pushMarks(s);
+  },
+  'mark.clear'(uid, m) { const s = this.scene(m.scene); need(this.isGM(uid) || s.id === this.s.active); const all = m.all && this.isGM(uid); for (const c of Object.values(s.marks ?? {})) for (const k of Object.keys(c)) if (all || c[k] === uid) delete c[k]; this.pushMarks(s); },
   'token.level'(uid, m) { // the gamemaster moves anyone; players need stairs, a ladder or similar underfoot
     const s = this.scene(m.scene), t = this.token(s, m.id, uid), from = this.layer(s, t.level), to = this.layer(s, m.to), under = from.props.find(p => p.link === to.id && p.x < t.x + t.size && p.y < t.y + t.size && p.x + p.w > t.x && p.y + p.h > t.y);
-    need(this.isGM(uid) || (under && this.sees(s, uid, from, under.x, under.y, under.w, under.h)), 'Stand on stairs, a ladder or an opening to change layers.');
-    const end = under && wayBack(to, from, under); t.level = to.id; if (end) { t.x = Math.floor(end.x); t.y = Math.floor(end.y); place(t, s); } this.pushTokens(s);
+    need(this.isGM(uid) || this.s.freeMove || (under && this.sees(s, uid, from, under.x, under.y, under.w, under.h)), 'Stand on stairs, a ladder or an opening to change layers.');
+    const end = under && wayBack(to, from, under); t.level = to.id; delete t.plan; if (end) { t.x = Math.floor(end.x); t.y = Math.floor(end.y); place(t, s); } this.pushTokens(s);
+  },
+  'token.look'(uid, m) { // players change their own icon freely; the gamemaster can change any
+    const s = this.scene(m.scene), t = this.token(s, m.id, uid), set = m.set ?? {}, mix = was => ({ art: set.art === undefined ? was.art ?? null : cleanArt(set.art), shape: cleanShape(set.shape ?? was.shape), scale: cleanScale(set.scale ?? was.scale) });
+    if (t.charId) return this.editChar(t.owner, c => { c.icon = mix(c.icon ?? {}); });
+    const n = mix(t); Object.assign(t, n, { art: n.art ?? (t.owner ? 't:knight' : t.art), custom: true }); this.pushTokens(s);
   },
   'token.edit'(uid, m) {
     const s = this.scene(m.scene), t = this.token(s, m.id, uid), set = m.set ?? {};
@@ -351,7 +392,7 @@ function editToken(t, set) {
   for (const [k, v] of Object.entries(set)) {
     if (locked.includes(k)) continue;
     if (Object.hasOwn(text, k)) t[k] = str(v, text[k]) || (k === 'name' ? t.name : ''); else if (Object.hasOwn(nums, k)) t[k] = int(v, ...nums[k]);
-    else if (k === 'hidden') t.hidden = !!v; else if (k === 'size' && [1, 2, 3, 4].includes(v)) t.size = v; else if (k === 'art') t.art = cleanArt(v) ?? t.art;
+    else if (k === 'hidden') t.hidden = !!v; else if (k === 'size' && [1, 2, 3, 4].includes(v)) t.size = v; else if (k === 'shape') t.shape = cleanShape(v); else if (k === 'scale') t.scale = cleanScale(v); else if (k === 'art') t.art = cleanArt(v) ?? t.art;
   }
   if (t.hp > t.maxHp) t.hp = t.maxHp;
 }

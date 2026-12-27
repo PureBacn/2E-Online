@@ -105,3 +105,50 @@ test('saved maps come back whole, and damaged ones are refused or cleaned', () =
 test('rooms from before layers are upgraded', () => {
   const s = upgradeScene({ id: 'x', name: 'Old', w: 10, h: 10, bg: null, tiles: { '1,1': 'wall' }, props: [], tokens: { t: { id: 't', x: 1, y: 1 } }, fog: { on: true, open: { '1,1': 1 } } }); assert.equal(s.levels[0].tiles['1,1'], 'wall'); assert.ok(s.fogOn && fogOpen(s.levels[0].fog, '1,1')); assert.equal(s.tokens.t.level, s.levels[0].id);
 });
+test('new players land where the fog is lifted', () => {
+  const { room, act, S, scene, ground } = setup(), own = () => Object.values(S().tokens).find(t => t.owner === 'cat'); S().start = { x: 2, y: 2, level: ground().id };
+  act('gm', 'fog.set', { scene, on: true }); room.join('cat', 'Cat'); assert.ok(own(), 'still placed when nothing is revealed'); act('gm', 'token.del', { scene, id: own().id });
+  act('gm', 'fog.set', { scene, level: ground().id, cells: { '9,9': 1 } }); room.join('cat', 'Cat'); assert.deepEqual([own().x, own().y], [9, 9]);
+});
+
+test('icons take any shape and size, follow the character, and are the owner’s to change', () => {
+  const { room, act, S, scene, last, npc } = setup(), own = () => Object.values(S().tokens).find(t => t.owner === 'ann'), look = (u, set, id = own().id) => act(u, 'token.look', { scene, id, set });
+  assert.equal(look('ann', { art: 'a:abcdefgh12', shape: 'none', scale: 6 }), null); assert.deepEqual([own().art, own().shape, own().scale], ['a:abcdefgh12', 'none', 6]);
+  act('ann', 'char.bring', { id: 'char-ann-1', data: { name: 'Hero', portrait: 't:wizard' } }); assert.equal(own().art, 'a:abcdefgh12', 'a look chosen earlier moves onto the character'); assert.equal(last('ann', 'char').char.data.icon.scale, 6);
+  look('ann', { scale: .3 }); assert.deepEqual([own().art, own().shape, own().scale], ['a:abcdefgh12', 'none', .3]); assert.equal(last('bob', 'tokens').tokens.find(t => t.owner === 'ann').scale, .3);
+  look('ann', { art: null }); assert.equal(own().art, 't:wizard'); look('gm', { shape: 'hexagon' }); assert.equal(own().shape, 'hexagon'); assert.ok(look('bob', { scale: 9 })); look('ann', { scale: 1e9, shape: 'evil' }); assert.deepEqual([own().scale, own().shape], [20, 'circle']);
+  const id = npc(); look('gm', { shape: 'square', scale: 2 }, id); const kept = Object.values(cleanScene(JSON.parse(JSON.stringify(S()))).tokens)[0]; assert.deepEqual([kept.shape, kept.scale], ['square', 2]);
+});
+test('awards arrive exactly once, even over an older or offline sheet', () => {
+  const { room, act, last } = setup(), c = u => room.s.members[u].char.data, bring = (u, data) => act(u, 'char.bring', { id: `char-${u}-1`, data }); assert.ok(act('gm', 'award', { ids: ['ann'], xp: 10 })); bring('ann', { name: 'Ada' }); bring('bob', { name: 'Bo' });
+  const old = structuredClone(c('ann')); assert.equal(act('gm', 'award', { ids: ['ann', 'bob'], xp: 80, hero: 1 }), null); assert.deepEqual([c('ann').xp, c('ann').hero, c('bob').xp], [80, 2, 80]); assert.equal(last('ann', 'log').entry.text, 'Ada and Bo gain 80 XP and 1 Hero Point.');
+  act('ann', 'char.edit', { data: { ...old, notes: 'mid-edit' } }); assert.deepEqual([c('ann').xp, c('ann').hero, c('ann').notes], [80, 2, 'mid-edit']);
+  const home = structuredClone(c('ann')); room.leave('ann'); act('gm', 'award', { ids: ['ann'], xp: 40 }); room.join('ann', 'Ann'); bring('ann', { ...home, notes: 'at home', updated: Date.now() + 5 }); assert.deepEqual([c('ann').xp, c('ann').notes], [120, 'at home']); bring('ann', c('ann')); assert.equal(c('ann').xp, 120);
+  act('gm', 'award', { ids: ['ann'], hero: 1 }); assert.equal(c('ann').hero, 3); assert.ok(act('gm', 'award', { ids: ['ann'], hero: 1 })); act('gm', 'award', { ids: ['ann'], xp: -500 }); assert.equal(c('ann').xp, 0); assert.ok(act('ann', 'award', { ids: ['ann'], xp: 10 }), 'players can’t award');
+  act('gm', 'char.edit', { uid: 'bob', hero: 0, xp: 990 }); assert.deepEqual([c('bob').hero, c('bob').xp], [0, 990]);
+});
+
+test('free movement lets players change layers without stairs', () => {
+  const { act, S, scene, last } = setup(), me = () => Object.values(S().tokens).find(t => t.owner === 'ann'); act('gm', 'layer.add', { scene, below: true }); const low = S().levels[0].id, go = () => act('ann', 'token.level', { scene, id: me().id, to: low });
+  assert.ok(go()); assert.ok(act('ann', 'room.edit', { freeMove: true })); act('gm', 'room.edit', { freeMove: true }); assert.equal(last('ann', 'scene').scene.layerNames.length, 2); assert.equal(go(), null); assert.equal(me().level, low);
+});
+test('planned moves are shown, then confirmed or dropped', () => {
+  const { act, S, scene, last, npc } = setup(), me = () => Object.values(S().tokens).find(t => t.owner === 'ann'), seen = () => last('bob', 'tokens').tokens.find(t => t.owner === 'ann'), { x, y } = me();
+  act('ann', 'token.plan', { scene, id: me().id, x: x + 3, y }); assert.deepEqual(seen().plan, { x: x + 3, y }); assert.deepEqual([me().x, me().y], [x, y]); assert.ok(act('bob', 'token.plan', { scene, id: me().id, x: 0, y: 0 }));
+  act('ann', 'token.move', { scene, id: me().id, x: x + 3, y }); assert.equal(seen().plan, undefined); assert.equal(seen().x, x + 3); const id = npc({ name: 'Sneak', hidden: true }); act('gm', 'token.plan', { scene, id, x: 1, y: 1 }); assert.ok(!JSON.stringify(last('bob', 'tokens')).includes('Sneak'));
+});
+test('pointers are shared but never give away hidden things', () => {
+  const { room, act, S, scene, ground, box, npc } = setup(), level = ground().id, at = (u, x, y) => { box.bob.length = 0; room.handle(u, { op: 'cursor', scene, level, x, y }); return box.bob.filter(m => m.t === 'cursor'); };
+  assert.deepEqual([at('ann', 2.5, 2.5)[0].x, box.ann.some(m => m.t === 'cursor')], [2.5, false]); const id = npc({ hidden: true }), t = S().tokens[id]; at('gm', 0, 0); assert.deepEqual(at('gm', t.x + .5, t.y + .5), [{ t: 'cursor', uid: 'gm', off: true }]); assert.deepEqual(at('gm', t.x + .5, t.y + .5), []);
+  act('gm', 'fog.set', { scene, on: true }); assert.deepEqual(at('gm', 2, 2), []); act('gm', 'layer.add', { scene, below: true }); room.handle('gm', { op: 'cursor', scene, level: S().levels[0].id, x: 1, y: 1 }); assert.ok(!box.bob.some(m => m.t === 'cursor')); at('ann', NaN, 'x');
+});
+test('anyone can highlight squares they see, and clear only their own', () => {
+  const { act, S, scene, ground, last } = setup(), level = ground().id, set = (u, cells) => act(u, 'mark.set', { scene, level, cells }), seen = u => last(u, 'marks').marks[level]; set('ann', { '1,1': 1, '2,1': 1, '999,1': 1 }); assert.deepEqual(seen('bob'), { '1,1': 'ann', '2,1': 'ann' });
+  set('bob', { '1,1': 0 }); assert.equal(seen('bob')['1,1'], 'ann'); act('bob', 'mark.clear', { scene, all: true }); assert.equal(Object.keys(seen('bob')).length, 2); act('gm', 'scene.grow', { scene, left: 4 }); assert.equal(S().marks[level]['5,1'], 'ann');
+  act('gm', 'fog.set', { scene, on: true }); set('gm', { '9,9': 1 }); assert.deepEqual(seen('bob'), {}); act('gm', 'fog.set', { scene, level, cells: { '9,9': 1 } }); assert.deepEqual(seen('bob'), { '9,9': 'gm' }); set('ann', { '0,0': 1 }); assert.equal(S().marks[level]['0,0'], undefined); act('gm', 'mark.clear', { scene, all: true }); assert.deepEqual(S().marks[level], {});
+});
+test('the gamemaster can give any item, and it lands on the sheet once', () => {
+  const { room, act, last } = setup(), c = () => room.s.members.ann.char.data, give = (item, u = 'gm') => act(u, 'item.give', { ids: ['ann'], item }); assert.ok(give({ name: 'Rope' })); act('ann', 'char.bring', { id: 'char-ann-1', data: { name: 'Ada' } }); const old = structuredClone(c()), had = old.gear.length;
+  give({ name: 'Moonlit key', qty: 2, bulk: .1 }); assert.equal(last('ann', 'log').entry.text, 'Ada receives Moonlit key × 2.'); give({ name: 'Moonlit key', qty: 1, bulk: .1 }); assert.deepEqual(c().gear.slice(had), [{ name: 'Moonlit key', qty: 3, bulk: .1 }]);
+  act('ann', 'char.edit', { data: old }); assert.equal(c().gear.at(-1).qty, 3); give({ name: 'Longsword' }); assert.equal(c().weapons.at(-1).base, 'Longsword'); assert.ok(give({ name: ' ' })); assert.ok(give({ name: 'Crown' }, 'ann'));
+});

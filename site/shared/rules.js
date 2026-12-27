@@ -14,13 +14,18 @@ const list = (v, n) => Array.isArray(v) ? v.slice(0, n) : [];
 const obj = v => v && typeof v === 'object' && !Array.isArray(v) ? v : {};
 const attrs = (v, n) => { const a = list(v, n).map(x => own(ATTRS, x)); return Array.from({ length: n }, (_, i) => a[i] ?? null); };
 export const cleanConditions = v => Object.fromEntries(Object.entries(obj(v)).filter(([k, x]) => own(CONDITIONS, k) && +x > 0).map(([k, x]) => [k, CONDITIONS[k][0] ? int(x, 1, 20) : 1]));
+// How a token looks: its own picture (or null for the portrait), outline, and size compared with its space on the grid.
+export const SHAPES = { circle: 'Circle', square: 'Square', rounded: 'Rounded', hexagon: 'Hexagon', diamond: 'Diamond', none: 'No frame' };
+export const cleanShape = v => typeof v === 'string' && Object.hasOwn(SHAPES, v) ? v : 'circle';
+export const cleanScale = v => typeof v === 'number' && Number.isFinite(v) ? Math.max(.1, Math.min(20, Math.round(v * 100) / 100)) : 1;
+export const XP_LEVEL = 1000;
 export const cleanArt = v => typeof v === 'string' && /^[pta]:[\w-]{1,48}$/.test(v) ? v : null;
 export const LEVEL_BOOSTS = [5, 10, 15, 20];
 
 export function normalize(raw) {
   const c = obj(raw), b = obj(c.boosts), k = obj(c.know);
   return {
-    v: 1, updated: num(c.updated, 0, 1e15, 0), name: str(c.name, 60), pronouns: str(c.pronouns, 30), portrait: cleanArt(c.portrait), notes: str(c.notes, 8000),
+    v: 1, updated: num(c.updated, 0, 1e15, 0), name: str(c.name, 60), pronouns: str(c.pronouns, 30), portrait: cleanArt(c.portrait), icon: c.icon && typeof c.icon === 'object' ? { art: cleanArt(c.icon.art), shape: cleanShape(c.icon.shape), scale: cleanScale(c.icon.scale) } : null, notes: str(c.notes, 8000),
     level: int(c.level, 1, 20, 1), ancestry: own(ANCESTRIES, c.ancestry), heritage: str(c.heritage, 40) || null, background: own(BACKGROUNDS, c.background), cls: own(CLASSES, c.cls), sub: str(c.sub, 40) || null,
     altBoosts: !!c.altBoosts,
     boosts: { anc: attrs(b.anc, 2), bg: attrs(b.bg, 2), cls: attrs(b.cls, 1), free: attrs(b.free, 4), ...Object.fromEntries(LEVEL_BOOSTS.map(l => [l, attrs(b[l], 4)])) },
@@ -34,7 +39,7 @@ export function normalize(raw) {
     spells: list(c.spells, 200).map(s => ({ name: str(s?.name, 60), rank: int(s?.rank, 0, 10, 0), note: str(s?.note, 500) })), slotsUsed: Object.fromEntries(Array.from({ length: 10 }, (_, i) => [i + 1, int(obj(c.slotsUsed)[i + 1], 0, 9)])),
     focus: int(c.focus, 0, 3), focusMax: int(c.focusMax, 0, 3),
     adjust: Object.fromEntries(['per', 'fort', 'ref', 'will', 'atk', 'arm', 'dc', 'spell'].map(p => [p, int(obj(c.adjust)[p], 0, 4)])), hpBonus: int(c.hpBonus, -500, 500, 0), speedBonus: int(c.speedBonus, -60, 200, 0),
-    hp: c.hp === null || c.hp === undefined ? null : int(c.hp, 0, 9999), tempHp: int(c.tempHp, 0, 999), hero: int(c.hero, 0, 3, 1), conditions: cleanConditions(c.conditions),
+    hp: c.hp === null || c.hp === undefined ? null : int(c.hp, 0, 9999), tempHp: int(c.tempHp, 0, 999), hero: int(c.hero, 0, 3, 1), xp: int(c.xp, 0, 1e6, 0), got: list(c.got, 200).map(x => str(x, 12)), conditions: cleanConditions(c.conditions),
     know: { languages: str(k.languages, 300) },
   };
 }

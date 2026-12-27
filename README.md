@@ -1,4 +1,6 @@
-# 2E Online: Waymeet
+# 2E Online
+
+**[Play now at purebacn.github.io/2E-Online](https://purebacn.github.io/2E-Online/)**
 
 Play second-edition fantasy tabletop in the browser. Create characters, host a room, build maps from
 ready-made or uploaded art, and run the game as gamemaster. It is a static site, so GitHub Pages can host all of it.
@@ -26,7 +28,13 @@ Browsers keep separate storage for each.
 - **Layers.** Add cliffs or upper floors above the ground and tunnels below it, up to 12 layers. To connect two, place something from **Ways** (stairs, ladder, trapdoor), select it, and choose where it leads.
 - **What players see.** Cliff tops are visible from below. Upper floors and tunnels are sent only to players who are on them.
 - **Size.** Paint past an edge, or use the Maps tab, to grow a map up to 500 by 500 squares.
+- **Highlight, plan and point.** Anyone can highlight squares, use **Plan** to show a move before making it, and see where others are pointing. None of these reveal hidden creatures or fogged squares.
+- **Icons.** Select your token to upload an icon and set its shape and size.
 - **Players.** Everyone who joins gets a token at the start square, and tokens follow when the gamemaster moves the group to another map.
+
+## Running the game
+
+In the **Party** tab, the gamemaster can give XP, Hero Points and any item, listed or made up. Everything goes straight onto the player's sheet, even if they are away. **Let players move anywhere** removes the need for stairs between layers.
 
 ## How it works
 

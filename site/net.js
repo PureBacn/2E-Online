@@ -40,9 +40,10 @@ async function host(state, on) {
   const timer = setInterval(flush, 1000), hide = () => flush(); addEventListener('pagehide', hide); document.addEventListener('visibilitychange', hide);
   let used = (await store.all('assets')).filter(a => a.room === state.id).reduce((n, a) => n + a.data.byteLength, 0);
 
+  const wanted = new Map(); // images someone asked for before their owner finished sending them
   function accept(conn) {
-    let uid = null, seen = Date.now(), budget = 60, asked = false;
-    const beat = setInterval(() => { budget = 60; if (Date.now() - seen > LOST) conn.close(); else if (conn.open) conn.send(pack({ t: 'beat' })); }, BEAT);
+    let uid = null, seen = Date.now(), budget = 60, moves = 80, asked = false;
+    const beat = setInterval(() => { budget = 60; moves = 80; if (Date.now() - seen > LOST) conn.close(); else if (conn.open) conn.send(pack({ t: 'beat' })); }, BEAT);
     const gone = () => { clearInterval(beat); if (!uid) return; const set = conns.get(uid); set?.delete(conn); if (!set?.size) { conns.delete(uid); room.leave(uid); } uid = null; };
     conn.on('close', gone); conn.on('error', gone); conn.on('iceStateChanged', s => { if (s === 'failed' || s === 'closed') conn.close(); });
     conn.on('data', async raw => {
@@ -54,13 +55,14 @@ async function host(state, on) {
         asked = true; const id = await store.publicId(m.secret); if (closed) return;
         if (id === me) return; uid = id; if (!conns.has(uid)) conns.set(uid, new Set()); conns.get(uid).add(conn); room.join(uid, m.name);
         if (!room.online.has(uid)) { const set = conns.get(uid); setTimeout(() => { set?.delete(conn); conn.close(); }, 1000); }
-      } else if (uid && m.t === 'asset') { const a = /^[a-z0-9]{8,40}$/.test(m.id) && await store.get('assets', m.id); if (a && conn.open) conn.send({ asset: { id: a.id, data: a.data } }); }
-      else if (uid && m.op && m.op !== 'constructor' && budget-- > 0) room.handle(uid, m);
+      } else if (uid && m.t === 'asset') { const a = /^[a-z0-9]{8,40}$/.test(m.id) && await store.get('assets', m.id); if (a && conn.open) conn.send({ asset: { id: a.id, data: a.data } }); else if (!a && typeof m.id === 'string' && wanted.size < 500) wanted.set(m.id, (wanted.get(m.id) ?? new Set()).add(conn)); }
+      else if (uid && m.op && m.op !== 'constructor' && (m.op === 'cursor' ? moves-- > 0 : budget-- > 0)) room.handle(uid, m);
     });
     async function receive(a) {
       const data = a.data instanceof ArrayBuffer ? a.data : ArrayBuffer.isView(a.data) ? a.data.buffer.slice(a.data.byteOffset, a.data.byteOffset + a.data.byteLength) : null, mime = data && store.sniff(data);
       if (!uid || !mime || data.byteLength > store.MAX_IMAGE || used + data.byteLength > ROOM_ASSETS || !/^[a-z0-9]{8,40}$/.test(a.id) || await store.get('assets', a.id)) return;
       used += data.byteLength; await store.put('assets', { id: a.id, name: 'Shared image', kind: 'token', mime, w: 1, h: 1, data, created: Date.now(), room: state.id });
+      if (!closed) on.asset(a.id, data); for (const c of wanted.get(a.id) ?? []) if (c.open) c.send({ asset: { id: a.id, data } }); wanted.delete(a.id);
     }
   }
   let tries = 0;

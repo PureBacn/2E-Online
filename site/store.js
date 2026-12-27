@@ -40,11 +40,12 @@ export function sniff(buf) { // trust the bytes, not the label; SVG is refused b
   return b.length < 12 ? null : s.startsWith('\x89PNG') ? 'image/png' : b[0] === 0xff && b[1] === 0xd8 ? 'image/jpeg' : s.startsWith('GIF8') ? 'image/gif' : s.startsWith('RIFF') && s.slice(8) === 'WEBP' ? 'image/webp' : null;
 }
 export const MAX_IMAGE = 8 * 1024 * 1024;
-const EDGE = { token: 512, prop: 1024, map: 4096 };
+const EDGE = { token: 1024, prop: 1024, map: 4096 };
+const viaTag = async file => { const url = URL.createObjectURL(file), i = new Image(); try { i.src = url; await i.decode(); i.width = i.naturalWidth || 512; i.height = i.naturalHeight || 512; return i; } finally { setTimeout(() => URL.revokeObjectURL(url), 10000); } };
 export async function importImage(file, kind) {
-  if (!sniff(await file.slice(0, 12).arrayBuffer())) throw new Error(`${file.name} isn’t a PNG, JPEG, WebP or GIF image.`);
-  const bmp = await createImageBitmap(file).catch(() => { throw new Error(`${file.name} could not be read as an image.`); });
-  const k = Math.min(1, EDGE[kind] / Math.max(bmp.width, bmp.height)), c = document.createElement('canvas');
+  // Anything the browser can show is accepted. It is redrawn as a plain picture, so nothing but pixels is kept or shared.
+  const bmp = await createImageBitmap(file).catch(() => viaTag(file)).catch(() => { throw new Error(`This browser can’t open ${file.name} as an image. Try saving it as PNG or JPEG.`); });
+  const k = (/svg/.test(file.type) ? EDGE[kind] : Math.min(EDGE[kind], Math.max(bmp.width, bmp.height))) / Math.max(bmp.width, bmp.height), c = document.createElement('canvas');
   c.width = Math.max(1, Math.round(bmp.width * k)); c.height = Math.max(1, Math.round(bmp.height * k));
   const g = c.getContext('2d'); g.imageSmoothingQuality = 'high'; g.drawImage(bmp, 0, 0, c.width, c.height);
   const blob = await new Promise(r => c.toBlob(r, 'image/webp', .86));
@@ -58,16 +59,16 @@ const b64 = buf => new Promise(r => { const f = new FileReader(); f.onload = () 
 const unb64 = s => Uint8Array.from(atob(s), c => c.charCodeAt(0)).buffer;
 const packAssets = async refs => (await Promise.all([...new Set(refs)].filter(r => r?.startsWith('a:')).map(r => get('assets', r.slice(2))))).filter(Boolean);
 export async function exportCharacter(id) {
-  const c = await get('characters', id), as = await packAssets([c.data.portrait]);
+  const c = await get('characters', id), as = await packAssets([c.data.portrait, c.data.icon?.art]);
   return { waymeet: 'character', v: 1, data: c.data, assets: await Promise.all(as.map(async a => ({ ...a, data: await b64(a.data) }))) };
 }
 export async function exportRoom(id) {
-  const r = await get('rooms', id), refs = Object.values(r.scenes).flatMap(s => mapRefs(upgradeScene(s))).concat(Object.values(r.members).map(m => m.char?.data.portrait));
+  const r = await get('rooms', id), refs = Object.values(r.scenes).flatMap(s => mapRefs(upgradeScene(s))).concat(Object.values(r.members).flatMap(m => [m.char?.data.portrait, m.char?.data.icon?.art]));
   return { waymeet: 'room', v: 1, data: r, assets: await Promise.all((await packAssets(refs)).map(async a => ({ ...a, data: await b64(a.data) }))) };
 }
 export async function importFile(file) {
-  let j; try { j = JSON.parse(await file.text()); } catch { throw new Error('That file isn’t a Waymeet export.'); }
-  if (!['character', 'room', 'map'].includes(j?.waymeet) || !j.data) throw new Error('That file isn’t a Waymeet export.');
+  let j; try { j = JSON.parse(await file.text()); } catch { throw new Error('That file isn’t a 2E Online export.'); }
+  if (!['character', 'room', 'map'].includes(j?.waymeet) || !j.data) throw new Error('That file isn’t a 2E Online export.');
   for (const a of j.assets ?? []) { const data = unb64(a.data), mime = sniff(data); if (mime && data.byteLength <= MAX_IMAGE && /^[a-z0-9]{8,40}$/.test(a.id) && !await get('assets', a.id)) await put('assets', { id: a.id, name: String(a.name).slice(0, 60), kind: a.kind, mime, w: +a.w || 1, h: +a.h || 1, data, created: Date.now(), room: a.room }); }
   if (j.waymeet === 'character') return { kind: 'character', id: await newCharacter(j.data) };
   if (j.waymeet === 'map') return { kind: 'map', id: await saveMap(cleanScene(j.data)) };

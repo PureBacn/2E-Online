@@ -1,6 +1,6 @@
 # Notices
 
-Waymeet is an unofficial fan-made tool. It is not published, endorsed or approved by Paizo Inc.
+2E Online is an unofficial fan-made tool. It is not published, endorsed or approved by Paizo Inc.
 
 **Game mechanics.** `site/shared/srd.js` contains names, levels, traits, prerequisites and numbers from
 *Pathfinder Player Core* and *Pathfinder Player Core 2* (Paizo Inc.), which are released under the
