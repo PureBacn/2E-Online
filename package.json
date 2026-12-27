@@ -1,0 +1,12 @@
+{
+  "name": "waymeet",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Online tabletop for second-edition fantasy roleplaying: characters, rooms, maps.",
+  "type": "module",
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "start": "node dev.js",
+    "test": "node --test \"test/*.test.js\""
+  }
+}
